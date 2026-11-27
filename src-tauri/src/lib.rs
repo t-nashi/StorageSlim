@@ -45,6 +45,7 @@ use std::{
 use windows_sys::Win32::{Foundation::FILETIME, Storage::FileSystem::SetFileTime};
 
 mod exif;
+mod jpeg;
 mod psd;
 mod video;
 
@@ -695,11 +696,13 @@ fn process_static_image(
     let mut image = decode_input_image(entry, settings.decode_limit_mb)?;
     // メタデータを削除する場合も、表示方向は画素へ反映して維持する。
     image.apply_orientation(orientation);
+    let source_dimensions = image.dimensions();
     let resized = resize_dynamic_image(image, &settings.resize);
     let (width, height) = resized.dimensions();
     check_encoder_dimensions(width, height, output_format, warnings)?;
 
     let mut encoded = encode_static_image(&resized, settings, output_format)?;
+    drop(resized);
     if let Some(mut tiff) = source_exif {
         // リサイズすると EXIF の寸法が実際と食い違うため合わせる。
         exif::patch_dimensions(&mut tiff, width, height);
@@ -716,6 +719,25 @@ fn process_static_image(
     if can_fall_back_to_source_copy(entry, settings, encoded.len() as u64) {
         warnings.push("再圧縮すると大きくなるため元ファイルをコピー".to_string());
         return copy_source_as_output(entry, output_path).map(|_| (width, height));
+    }
+
+    // JPEGの形式・実寸・表示方向を保ち、削除対象が無い場合だけ元のバイト列を使う。
+    if matches!(settings.metadata_mode, MetadataMode::Strip)
+        && entry.format == InputFormat::Jpeg
+        && output_format == OutputFormat::Jpeg
+        && orientation == Orientation::NoTransforms
+        && (width, height) == source_dimensions
+        && encoded.len() as u64 > entry.file_size
+    {
+        if let Ok(source) = fs::read(&entry.source_path) {
+            if source.len() as u64 == entry.file_size && jpeg::already_stripped(&source) {
+                encoded = source;
+                warnings.push(
+                    "削除対象のメタデータがなく、再圧縮すると大きくなるため元ファイルをコピー"
+                        .to_string(),
+                );
+            }
+        }
     }
 
     fs::write(output_path, encoded)
@@ -880,8 +902,8 @@ fn can_fall_back_to_source_copy(
     if !matches!(settings.output_format, OutputFormat::Original) {
         return false;
     }
-    // メタデータ削除と撮影日のみ保持は再エンコードによって実現しているため、
-    // コピーでは満たせない。元ファイルをそのまま渡すと GPS まで残ってしまう。
+    // 一般のコピーはメタデータ削除・撮影日のみの選別を満たせない。
+    // 削除済みと確認できたJPEGの例外は静止画処理で判定する。
     if !matches!(settings.metadata_mode, MetadataMode::Keep) {
         return false;
     }
@@ -1957,7 +1979,7 @@ mod tests {
         converted.output_format = OutputFormat::Jpeg;
         assert!(!can_fall_back_to_source_copy(&entry, &converted, 2_000));
 
-        // メタデータ削除は再エンコードでしか実現できないため、コピーで代替できない。
+        // PNGはメタデータ削除時のコピーの対象外。
         let mut stripped = base.clone();
         stripped.metadata_mode = MetadataMode::Strip;
         assert!(!can_fall_back_to_source_copy(&entry, &stripped, 2_000));
@@ -2035,19 +2057,57 @@ mod tests {
             let copied = fs::read(kept.output_path.as_ref().unwrap()).unwrap();
             assert_eq!(copied, fs::read(&input).unwrap(), "{name} がバイト一致しない");
 
-            // メタデータ削除は再エンコードでしか実現できないため、コピーしてはいけない。
+            // 削除対象のないJPEGだけは、削除指定でも元ファイルを使える。
             settings.metadata_mode = MetadataMode::Strip;
             let stripped = process_one(&entry, &settings, &output_root).unwrap();
             assert!(stripped.success, "{name}");
-            assert!(
-                stripped.saved_size.unwrap() < 0,
-                "{name}: メタデータ削除では再エンコードされ増加するはず ({:?})",
-                stripped.saved_size
-            );
-            assert!(
-                !stripped.warnings.iter().any(|w| w.contains("元ファイルをコピー")),
-                "{name}: メタデータ削除なのにコピーされた"
-            );
+            if entry.format == InputFormat::Jpeg {
+                assert_eq!(stripped.saved_size, Some(0));
+                assert_eq!(fs::read(stripped.output_path.unwrap()).unwrap(), copied);
+                assert!(stripped
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("削除対象のメタデータがなく")));
+
+                // 同一の出力形式を明示したときにも適用する。
+                settings.output_format = OutputFormat::Jpeg;
+                let explicit = process_one(&entry, &settings, &output_root).unwrap();
+                assert_eq!(fs::read(explicit.output_path.unwrap()).unwrap(), copied);
+
+                // EXIF付きならメタデータ削除と表示方向の補正を優先する。
+                let exif = exif::fixtures::sample_tiff();
+                let with_exif = exif::embed(&copied, OutputFormat::Jpeg, &exif, 640, 480).unwrap();
+                let exif_path = dir.join("exif.jpg");
+                fs::write(&exif_path, &with_exif).unwrap();
+                let exif_entry = inspect_single(&exif_path, &dir, "exif.jpg").unwrap();
+                let result = process_one(&exif_entry, &settings, &output_root).unwrap();
+                let bytes = fs::read(result.output_path.unwrap()).unwrap();
+                assert!(result.saved_size.unwrap() < 0);
+                assert!(exif::extract(&bytes, &InputFormat::Jpeg).is_none());
+                assert_eq!((result.width, result.height), (Some(480), Some(640)));
+                assert!(!result
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("元ファイルをコピー")));
+
+                settings.resize = ResizeSettings {
+                    mode: ResizeMode::LongEdge,
+                    value: Some(320),
+                    unit: ResizeUnit::Px,
+                };
+                let resized = process_one(&entry, &settings, &output_root).unwrap();
+                assert_eq!((resized.width, resized.height), (Some(320), Some(240)));
+                assert!(!resized
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("元ファイルをコピー")));
+            } else {
+                assert!(stripped.saved_size.unwrap() < 0, "{name}");
+                assert!(!stripped
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("元ファイルをコピー")));
+            }
         }
     }
 
