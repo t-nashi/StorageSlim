@@ -18,6 +18,13 @@
 - 同日、ユーザーが起動中の修正版アプリで生成した WebP の削除／保持2設定を提供した。両方1000×1500で正立し、復号した RGB 全画素が一致。削除設定は EXIF なし（90,142 byte）、保持設定は EXIF 49,830 byte / Orientation=1（139,998 byte）。実アプリでの JPEG → WebP の表示方向維持も確認できた。
 - 2026-10-08、修正・テスト・仕様書を `6fdcc49`、共有ルール・引き継ぎ記録を `a9db4b3` にコミットした。両方とも `origin/feature/psd-input` に反映済み。
 
+## 2026-11-27 macOS アプリを再ビルド
+
+- リモートと同じ `feature/psd-input` の `a9db4b3` から、`npm ci` と `npm run tauri build -- --bundles app` で Apple Silicon 向けの `src-tauri/target/release/bundle/macos/StorageSlim.app` を再生成した。既存の FFmpeg / ffprobe 9.0.1 を同梱した。
+- 生成したバンドルからアプリが起動し、同梱の FFmpeg / ffprobe が動作することを確認した。画像の表示方向に関する Rust テストは5件成功、実写真を指定する1件は対象外。
+- 同じバンドルのGUIで「フォルダ追加」から検証用の画像を読み込み、「PNG」「リサイズ変更なし」「メタデータを削除する」で変換した。`samples/input/sample-psd.psd` と `samples/input/sample-psd-rle.psd` は各160×90で出力され、ImageMagickで読んだPSDの統合画像と全画素が一致した。16bit/チャンネルとCMYKのPSDには非対応の理由が表示された。
+- `samples/input/sample-photo.jpg` を加工し、画素寸法480×720 / EXIF Orientation=8 のJPEGを用意した。同じGUI設定で720×480のPNGを出力し、EXIFチャンクがなく、ImageMagickで正しい向きに自動回転した参照画像と向きが一致することを確認した。検証後はGUIの設定と一覧を元に戻した。
+
 ## 2026-11-27 JPEGの容量増加とCLIの実現性を調査
 
 ### JPEGの実測
