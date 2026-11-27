@@ -32,6 +32,7 @@ use image::{
     RgbaImage,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "gui")]
 use tauri::{Emitter, Window};
 use walkdir::WalkDir;
 use webp::Encoder as WebpEncoder;
@@ -43,6 +44,11 @@ use std::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::{Foundation::FILETIME, Storage::FileSystem::SetFileTime};
+
+#[cfg(feature = "cli")]
+mod cli;
+#[cfg(feature = "cli")]
+pub use cli::run as run_cli;
 
 mod exif;
 mod jpeg;
@@ -63,6 +69,7 @@ enum InputFormat {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "camelCase")]
 enum OutputFormat {
     Original,
@@ -140,6 +147,7 @@ struct QualitySettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum MetadataMode {
     Strip,
@@ -237,6 +245,7 @@ pub(crate) struct BatchControl {
     pub(crate) stop_requested: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 async fn inspect_inputs(paths: Vec<String>) -> Result<InspectResponse, String> {
     tauri::async_runtime::spawn_blocking(move || inspect_inputs_impl(paths))
@@ -245,6 +254,7 @@ async fn inspect_inputs(paths: Vec<String>) -> Result<InspectResponse, String> {
         .map_err(|error| format!("{error:#}"))
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 async fn process_batch(
     window: Window,
@@ -255,28 +265,36 @@ async fn process_batch(
     control.stop_requested.store(false, Ordering::SeqCst);
     let control = control.inner().clone();
 
-    tauri::async_runtime::spawn_blocking(move || process_batch_impl(window, request, control))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("{error:#}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        process_batch_impl(request, control, &|event| {
+            let _ = window.emit("batch-progress", event);
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("{error:#}"))
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 fn pause_batch(control: tauri::State<'_, BatchControl>) {
     control.paused.store(true, Ordering::SeqCst);
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 fn resume_batch(control: tauri::State<'_, BatchControl>) {
     control.paused.store(false, Ordering::SeqCst);
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 fn stop_batch(control: tauri::State<'_, BatchControl>) {
     control.stop_requested.store(true, Ordering::SeqCst);
     control.paused.store(false, Ordering::SeqCst);
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 fn get_default_output_dir() -> Result<String, String> {
     default_output_root()
@@ -455,68 +473,82 @@ fn panic_payload_to_string(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
-fn process_batch_impl(window: Window, request: ProcessRequest, control: BatchControl) -> Result<ProcessResponse> {
+fn process_batch_impl(
+    request: ProcessRequest,
+    control: BatchControl,
+    report_progress: &dyn Fn(BatchProgress),
+) -> Result<ProcessResponse> {
     let output_root = resolve_output_root(&request.settings)?;
     fs::create_dir_all(&output_root)
         .with_context(|| format!("failed to create output root: {}", output_root.display()))?;
 
+    let protected_inputs = protected_input_paths(
+        request.settings.overwrite,
+        request
+            .entries
+            .iter()
+            .map(|entry| entry.source_path.as_str()),
+    );
     let total = request.entries.len();
     let mut results = Vec::with_capacity(total);
 
     for (index, entry) in request.entries.iter().enumerate() {
-        if !wait_until_batch_can_continue(&window, &control, index, total, Some(entry.source_path.clone())) {
+        if !wait_until_batch_can_continue(
+            report_progress,
+            &control,
+            index,
+            total,
+            Some(entry.source_path.clone()),
+        ) {
             break;
         }
 
-        let _ = window.emit(
-            "batch-progress",
-            BatchProgress {
-                completed: index,
-                total,
-                current_path: Some(entry.source_path.clone()),
-                state: BatchProgressState::Running,
-            },
-        );
+        report_progress(BatchProgress {
+            completed: index,
+            total,
+            current_path: Some(entry.source_path.clone()),
+            state: BatchProgressState::Running,
+        });
 
-        let result = catch_task_panic("processing", || process_one(entry, &request.settings, &output_root))
-            .unwrap_or_else(|error| ProcessResultItem {
-                source_path: entry.source_path.clone(),
-                output_path: None,
-                success: false,
-                output_format: None,
-                original_size: entry.file_size,
-                optimized_size: None,
-                saved_size: None,
-                saved_percent: None,
-                width: entry.width,
-                height: entry.height,
-                // `{:#}` にしないと anyhow の最外殻 context しか出ず、
-                // 本当の原因 (例: Memory limit exceeded) が失われる。
-                reason: Some(format!("{error:#}")),
-                warnings: Vec::new(),
-            });
+        let result = catch_task_panic("processing", || {
+            let format = resolve_output_format(entry, request.settings.output_format);
+            let output =
+                build_output_path(entry, &output_root, format, request.settings.overwrite)?;
+            ensure_output_is_not_other_input(&output, &entry.source_path, &protected_inputs)?;
+            process_image_to_path(entry, &request.settings, format, &output)
+        })
+        .unwrap_or_else(|error| ProcessResultItem {
+            source_path: entry.source_path.clone(),
+            output_path: None,
+            success: false,
+            output_format: None,
+            original_size: entry.file_size,
+            optimized_size: None,
+            saved_size: None,
+            saved_percent: None,
+            width: entry.width,
+            height: entry.height,
+            // `{:#}` にしないと anyhow の最外殻 context しか出ず、
+            // 本当の原因 (例: Memory limit exceeded) が失われる。
+            reason: Some(format!("{error:#}")),
+            warnings: Vec::new(),
+        });
         results.push(result);
 
-        let _ = window.emit(
-            "batch-progress",
-            BatchProgress {
+        report_progress(BatchProgress {
+            completed: index + 1,
+            total,
+            current_path: Some(entry.source_path.clone()),
+            state: BatchProgressState::Running,
+        });
+
+        if control.stop_requested.load(Ordering::SeqCst) {
+            report_progress(BatchProgress {
                 completed: index + 1,
                 total,
                 current_path: Some(entry.source_path.clone()),
-                state: BatchProgressState::Running,
-            },
-        );
-
-        if control.stop_requested.load(Ordering::SeqCst) {
-            let _ = window.emit(
-                "batch-progress",
-                BatchProgress {
-                    completed: index + 1,
-                    total,
-                    current_path: Some(entry.source_path.clone()),
-                    state: BatchProgressState::Stopping,
-                },
-            );
+                state: BatchProgressState::Stopping,
+            });
             break;
         }
     }
@@ -525,7 +557,7 @@ fn process_batch_impl(window: Window, request: ProcessRequest, control: BatchCon
 }
 
 fn wait_until_batch_can_continue(
-    window: &Window,
+    report_progress: &dyn Fn(BatchProgress),
     control: &BatchControl,
     completed: usize,
     total: usize,
@@ -535,42 +567,45 @@ fn wait_until_batch_can_continue(
         if control.stop_requested.load(Ordering::SeqCst) {
             return false;
         }
-        let _ = window.emit(
-            "batch-progress",
-            BatchProgress {
-                completed,
-                total,
-                current_path: current_path.clone(),
-                state: BatchProgressState::Paused,
-            },
-        );
+        report_progress(BatchProgress {
+            completed,
+            total,
+            current_path: current_path.clone(),
+            state: BatchProgressState::Paused,
+        });
         std::thread::sleep(Duration::from_millis(120));
     }
 
     if control.stop_requested.load(Ordering::SeqCst) {
-        let _ = window.emit(
-            "batch-progress",
-            BatchProgress {
-                completed,
-                total,
-                current_path,
-                state: BatchProgressState::Stopping,
-            },
-        );
+        report_progress(BatchProgress {
+            completed,
+            total,
+            current_path,
+            state: BatchProgressState::Stopping,
+        });
         return false;
     }
 
     true
 }
 
-fn process_one(entry: &InputEntry, settings: &BatchSettings, output_root: &Path) -> Result<ProcessResultItem> {
+#[cfg(test)]
+fn process_one(
+    entry: &InputEntry,
+    settings: &BatchSettings,
+    output_root: &Path,
+) -> Result<ProcessResultItem> {
     let output_format = resolve_output_format(entry, settings.output_format);
     let output_path = build_output_path(entry, output_root, output_format, settings.overwrite)?;
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create output directory: {}", parent.display()))?;
-    }
+    process_image_to_path(entry, settings, output_format, &output_path)
+}
 
+fn process_image_to_path(
+    entry: &InputEntry,
+    settings: &BatchSettings,
+    output_format: OutputFormat,
+    output_path: &Path,
+) -> Result<ProcessResultItem> {
     let mut warnings = Vec::new();
     if matches!(settings.metadata_mode, MetadataMode::Keep) {
         warnings.push("EXIF 以外 (XMP / ICC プロファイルなど) は保持されない".to_string());
@@ -584,8 +619,11 @@ fn process_one(entry: &InputEntry, settings: &BatchSettings, output_root: &Path)
         ));
     }
 
-    let processed_dimensions = if matches!(entry.format, InputFormat::Heic | InputFormat::Heif) && output_format == OutputFormat::Original {
-        process_heif_original_copy(entry, settings, &output_path, &mut warnings)?;
+    let staged_output = stage_output(output_path)?;
+    let processed_dimensions = if matches!(entry.format, InputFormat::Heic | InputFormat::Heif)
+        && output_format == OutputFormat::Original
+    {
+        process_heif_original_copy(entry, settings, &staged_output, &mut warnings)?;
         None
     } else if entry.animated {
         if output_format != OutputFormat::Gif {
@@ -593,15 +631,23 @@ fn process_one(entry: &InputEntry, settings: &BatchSettings, output_root: &Path)
                 "アニメーション GIF は GIF 以外の形式へ変換できません。"
             ));
         }
-        process_animated_gif(entry, settings, &output_path, &mut warnings)?;
+        process_animated_gif(entry, settings, &staged_output, &mut warnings)?;
         None
     } else {
-        Some(process_static_image(entry, settings, output_format, &output_path, &mut warnings)?)
+        Some(process_static_image(
+            entry,
+            settings,
+            output_format,
+            &staged_output,
+            &mut warnings,
+        )?)
     };
 
-    apply_timestamps(entry, settings, &output_path)?;
+    apply_timestamps(entry, settings, &staged_output)?;
 
-    let optimized_size = fs::metadata(&output_path)?.len();
+    save_staged_output(staged_output, output_path, settings.overwrite)?;
+
+    let optimized_size = fs::metadata(output_path)?.len();
     // 出力の方が大きくなる場合があるため、削減量は符号付きで扱う。
     // 0 に丸めると「膨らんだのに削減 0 B」と表示されてしまう。
     let saved_size = entry.file_size as i64 - optimized_size as i64;
@@ -613,7 +659,7 @@ fn process_one(entry: &InputEntry, settings: &BatchSettings, output_root: &Path)
     // 静止画は補正・リサイズ後の実寸を返す。出力を再デコードできない形式でも
     // 結果一覧の寸法が入力へ戻ってしまわないようにする。
     let (width, height) = processed_dimensions
-        .or_else(|| read_output_dimensions(entry, output_format, &output_path).ok())
+        .or_else(|| read_output_dimensions(entry, output_format, output_path).ok())
         .unwrap_or((entry.width.unwrap_or(0), entry.height.unwrap_or(0)));
 
     Ok(ProcessResultItem {
@@ -961,7 +1007,7 @@ fn process_animated_gif(
         resize_target_dimensions(canvas_width, canvas_height, &settings.resize);
     let mut canvas = RgbaImage::new(canvas_width, canvas_height);
 
-    // 出力ファイルはエンコードが成功してから作成する (0 byte ファイルを残さないため)。
+    // エンコードが成功してから一時出力へ書き込む。
     let mut buffer = Vec::new();
     {
         let mut encoder =
@@ -1270,7 +1316,7 @@ fn resolve_output_format(entry: &InputEntry, requested: OutputFormat) -> OutputF
             InputFormat::Webp => OutputFormat::Webp,
             InputFormat::Avif => OutputFormat::Avif,
             InputFormat::Heic | InputFormat::Heif => OutputFormat::Original,
-            // PSD へは書き戻せない。未解決のまま返し、process_one で理由付きの
+            // PSD へは書き戻せない。未解決のまま返し、画像処理で理由付きの
             // エラーにする。
             InputFormat::Psd => OutputFormat::Original,
         },
@@ -1292,6 +1338,66 @@ fn build_output_path(
     )
 }
 
+/// 上書き時に、処理対象とは別の入力ファイルへの衝突を検出する。
+fn protected_input_paths<'a>(
+    overwrite: bool,
+    paths: impl Iterator<Item = &'a str>,
+) -> HashSet<PathBuf> {
+    if overwrite {
+        paths
+            .filter_map(|path| fs::canonicalize(path).ok())
+            .collect()
+    } else {
+        HashSet::new()
+    }
+}
+
+fn ensure_output_is_not_other_input(
+    output: &Path,
+    source: &str,
+    protected_inputs: &HashSet<PathBuf>,
+) -> Result<()> {
+    if protected_inputs.is_empty() {
+        return Ok(());
+    }
+    if let Ok(path) = fs::canonicalize(output) {
+        if protected_inputs.contains(&path) && !fs::canonicalize(source).is_ok_and(|input| input == path) {
+            anyhow::bail!("出力先がバッチ内の別の入力ファイルと同じです: {}", output.display());
+        }
+    }
+    Ok(())
+}
+
+/// 同じフォルダの一時ファイルに書き、完成時だけ出力名に移す。
+fn stage_output(output: &Path) -> Result<tempfile::TempPath> {
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create output directory: {}", parent.display()))?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".storageslim-").suffix(".part");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let file = builder
+        .tempfile_in(std::path::absolute(parent)?)
+        .with_context(|| format!("failed to stage output: {}", output.display()))?;
+    Ok(file.into_temp_path())
+}
+
+fn save_staged_output(staged: tempfile::TempPath, output: &Path, overwrite: bool) -> Result<()> {
+    let result = if overwrite {
+        staged.persist(output)
+    } else {
+        staged.persist_noclobber(output)
+    };
+    result.with_context(|| format!("failed to finalize output: {}", output.display()))
+}
+
 /// 入力の相対パスと拡張子から出力先を決める。
 ///
 /// 上書きを許可しない場合は連番を付与する。画像・動画で共通の規則。
@@ -1302,6 +1408,12 @@ pub(crate) fn build_output_path_from(
     overwrite: bool,
 ) -> Result<PathBuf> {
     let relative_path = Path::new(relative);
+    if relative_path
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        anyhow::bail!("不正な出力相対パスです: {relative}");
+    }
     let stem = relative_path
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
@@ -1312,11 +1424,20 @@ pub(crate) fn build_output_path_from(
         return Ok(candidate);
     }
     let mut counter = 1u32;
-    while candidate.exists() {
-        candidate = output_root.join(parent).join(format!("{stem}_{counter}.{extension}"));
+    loop {
+        match fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to check output: {}", candidate.display()))
+            }
+            Ok(_) => {}
+        }
+        candidate = output_root
+            .join(parent)
+            .join(format!("{stem}_{counter}.{extension}"));
         counter += 1;
     }
-    Ok(candidate)
 }
 
 fn resize_dynamic_image(image: DynamicImage, settings: &ResizeSettings) -> DynamicImage {
@@ -1569,6 +1690,7 @@ pub(crate) fn is_hidden_or_system(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()

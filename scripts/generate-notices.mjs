@@ -66,12 +66,11 @@ function readLicenseTexts(root) {
   return texts;
 }
 
-function collectRustPackages() {
-  const target = process.env.NOTICES_TARGET ?? "x86_64-pc-windows-msvc";
+function collectRustPackages(target, featureArgs) {
   const meta = JSON.parse(
     run(
       "cargo",
-      ["metadata", "--format-version", "1", "--offline", "--filter-platform", target],
+      ["metadata", "--format-version", "1", ...featureArgs, "--offline", "--filter-platform", target],
       join(repoRoot, "src-tauri"),
     ),
   );
@@ -179,7 +178,12 @@ function renderLicenseTexts(groups) {
   return lines.join("\n");
 }
 
-const rust = collectRustPackages();
+const target = process.env.NOTICES_TARGET;
+const windowsOrSelected = collectRustPackages(target ?? "x86_64-pc-windows-msvc", ["--all-features"]);
+// CLIのCtrl+C処理など、macOS版だけに含まれるCLI依存も収録する。
+const macCli = target ? [] : collectRustPackages("aarch64-apple-darwin", ["--no-default-features", "--features", "cli"]);
+const rust = [...new Map([...windowsOrSelected, ...macCli].map((pkg) => [`${pkg.name}@${pkg.version}`, pkg])).values()]
+  .sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version));
 const npm = collectNpmPackages();
 const groups = groupLicenseTexts([
   ["Rust", rust],
@@ -247,7 +251,7 @@ writeFileSync(
     ffmpegSection,
     renderSection(
       "Rust クレート",
-      "アプリ本体（バックエンド）へリンクされる依存です。build-dependencies と dev-dependencies は配布物に含まれないため除外しています。",
+      "GUIまたはCLIへリンクされる依存です。build-dependencies と dev-dependencies は配布物に含まれないため除外しています。",
       rust,
     ),
     renderSection(

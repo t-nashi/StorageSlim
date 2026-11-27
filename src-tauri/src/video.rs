@@ -17,13 +17,15 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(feature = "gui")]
 use tauri::{Emitter, Window};
 use walkdir::WalkDir;
 
 use crate::{
     apply_timestamps_from, build_output_path_from, catch_task_panic, default_output_root,
-    is_hidden_or_system, BatchControl, MetadataMode, OutputMode, ResizeMode, ResizeSettings,
-    ResizeUnit, SkippedItem, TimestampSettings,
+    ensure_output_is_not_other_input, is_hidden_or_system, protected_input_paths, save_staged_output,
+    stage_output, BatchControl, MetadataMode, OutputMode, ResizeMode, ResizeSettings, ResizeUnit,
+    SkippedItem, TimestampSettings,
 };
 
 #[cfg(windows)]
@@ -46,11 +48,14 @@ const LONG_DURATION_SEC: f64 = 20.0 * 60.0;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum VideoOutputFormat {
     /// MP4 (H.264 + AAC)。互換性を最優先する既定の出力。
+    #[cfg_attr(feature = "cli", value(name = "mp4"))]
     Mp4H264,
     /// WebM (VP9 + Opus)。同じ体感画質で MP4 より小さくなるが、エンコードは遅い。
+    #[cfg_attr(feature = "cli", value(name = "webm"))]
     WebmVp9,
 }
 
@@ -166,6 +171,7 @@ fn audio_encoder(
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum QualityPreset {
     High,
@@ -187,6 +193,7 @@ impl QualityPreset {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum AudioMode {
     Copy,
@@ -198,21 +205,21 @@ pub(crate) enum AudioMode {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct VideoSettings {
-    output_format: VideoOutputFormat,
-    output_mode: OutputMode,
-    custom_output_dir: Option<String>,
-    overwrite: bool,
-    resize: ResizeSettings,
-    quality_preset: QualityPreset,
+    pub(crate) output_format: VideoOutputFormat,
+    pub(crate) output_mode: OutputMode,
+    pub(crate) custom_output_dir: Option<String>,
+    pub(crate) overwrite: bool,
+    pub(crate) resize: ResizeSettings,
+    pub(crate) quality_preset: QualityPreset,
     /// 詳細指定。CRF 対応エンコーダのときだけ効く。
-    crf_override: Option<u32>,
-    fps_limit: Option<u32>,
-    audio_mode: AudioMode,
-    audio_bitrate_kbps: u32,
-    metadata_mode: MetadataMode,
-    timestamps: TimestampSettings,
+    pub(crate) crf_override: Option<u32>,
+    pub(crate) fps_limit: Option<u32>,
+    pub(crate) audio_mode: AudioMode,
+    pub(crate) audio_bitrate_kbps: u32,
+    pub(crate) metadata_mode: MetadataMode,
+    pub(crate) timestamps: TimestampSettings,
     /// 同梱バイナリより優先して使う ffmpeg のパス。
-    ffmpeg_path: Option<String>,
+    pub(crate) ffmpeg_path: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -249,10 +256,10 @@ pub(crate) struct VideoInputEntry {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct VideoInspectResponse {
-    entries: Vec<VideoInputEntry>,
-    skipped: Vec<SkippedItem>,
+    pub(crate) entries: Vec<VideoInputEntry>,
+    pub(crate) skipped: Vec<SkippedItem>,
     /// 対象外種別の集約件数。1 件 1 行にすると一覧が埋まるため分けている。
-    excluded_count: usize,
+    pub(crate) excluded_count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +271,7 @@ pub(crate) struct VideoInspectResponse {
 pub(crate) struct VideoResultItem {
     source_path: String,
     output_path: Option<String>,
-    success: bool,
+    pub(crate) success: bool,
     /// 停止操作で打ち切ったもの。失敗とは区別して表示する。
     interrupted: bool,
     output_format: Option<String>,
@@ -284,19 +291,19 @@ pub(crate) struct VideoResultItem {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct VideoProcessResponse {
-    results: Vec<VideoResultItem>,
+    pub(crate) results: Vec<VideoResultItem>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct VideoProcessRequest {
-    entries: Vec<VideoInputEntry>,
-    settings: VideoSettings,
+    pub(crate) entries: Vec<VideoInputEntry>,
+    pub(crate) settings: VideoSettings,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct VideoProgress {
+pub(crate) struct VideoProgress {
     completed: usize,
     total: usize,
     current_path: Option<String>,
@@ -314,7 +321,9 @@ struct FfmpegTools {
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
     /// "setting" / "bundled" / "path"
+    #[cfg(feature = "gui")]
     source: &'static str,
+    #[cfg(feature = "gui")]
     version: String,
     encoders: HashSet<String>,
 }
@@ -328,6 +337,7 @@ enum RateControl {
 }
 
 impl RateControl {
+    #[cfg(any(feature = "gui", test))]
     fn as_str(self) -> &'static str {
         match self {
             RateControl::Crf => "crf",
@@ -574,7 +584,7 @@ fn resolve_tools(explicit: Option<&str>) -> Result<FfmpegTools> {
             continue;
         }
         match probe_version(&candidate) {
-            Ok(version) => {
+            Ok(_version) => {
                 let ffprobe = sibling_ffprobe(&candidate);
                 let ffprobe = if source == "path" || !ffprobe.exists() {
                     // PATH 経由なら ffprobe も PATH から引く。
@@ -590,8 +600,10 @@ fn resolve_tools(explicit: Option<&str>) -> Result<FfmpegTools> {
                 return Ok(FfmpegTools {
                     ffmpeg: candidate,
                     ffprobe,
+                    #[cfg(feature = "gui")]
                     source,
-                    version,
+                    #[cfg(feature = "gui")]
+                    version: _version,
                     encoders,
                 });
             }
@@ -608,6 +620,7 @@ fn resolve_tools(explicit: Option<&str>) -> Result<FfmpegTools> {
 }
 
 /// 出力形式ごとの利用可否。UI で選べる形式と CRF の有効・無効を決める。
+#[cfg(feature = "gui")]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct VideoFormatSupport {
@@ -621,6 +634,7 @@ pub(crate) struct VideoFormatSupport {
     message: Option<String>,
 }
 
+#[cfg(feature = "gui")]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct VideoEnvironment {
@@ -633,11 +647,13 @@ pub(crate) struct VideoEnvironment {
     message: Option<String>,
 }
 
+#[cfg(feature = "gui")]
 const OUTPUT_FORMATS: &[(VideoOutputFormat, &str)] = &[
     (VideoOutputFormat::Mp4H264, "mp4H264"),
     (VideoOutputFormat::WebmVp9, "webmVp9"),
 ];
 
+#[cfg(feature = "gui")]
 fn format_support(tools: &FfmpegTools) -> Vec<VideoFormatSupport> {
     OUTPUT_FORMATS
         .iter()
@@ -675,8 +691,11 @@ fn format_support(tools: &FfmpegTools) -> Vec<VideoFormatSupport> {
         .collect()
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
-pub(crate) async fn video_environment(ffmpeg_path: Option<String>) -> Result<VideoEnvironment, String> {
+pub(crate) async fn video_environment(
+    ffmpeg_path: Option<String>,
+) -> Result<VideoEnvironment, String> {
     tauri::async_runtime::spawn_blocking(move || match resolve_tools(ffmpeg_path.as_deref()) {
         Ok(tools) => {
             let formats = format_support(&tools);
@@ -719,6 +738,7 @@ fn has_video_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 pub(crate) async fn inspect_video_inputs(
     paths: Vec<String>,
@@ -730,7 +750,10 @@ pub(crate) async fn inspect_video_inputs(
         .map_err(|error| format!("{error:#}"))
 }
 
-fn inspect_impl(paths: Vec<String>, ffmpeg_path: Option<&str>) -> Result<VideoInspectResponse> {
+pub(crate) fn inspect_impl(
+    paths: Vec<String>,
+    ffmpeg_path: Option<&str>,
+) -> Result<VideoInspectResponse> {
     let tools = resolve_tools(ffmpeg_path)?;
 
     let mut entries = Vec::new();
@@ -820,7 +843,7 @@ fn ffprobe_json(tools: &FfmpegTools, path: &Path) -> Result<Value> {
             "-show_format",
             "-show_streams",
         ])
-        .arg(path)
+        .arg(std::path::absolute(path)?)
         .output()
         .with_context(|| format!("failed to run {}", tools.ffprobe.display()))?;
 
@@ -1133,7 +1156,7 @@ fn build_encode_plan(
         "-progress".into(),
         "pipe:1".into(),
         "-i".into(),
-        entry.source_path.clone(),
+        std::path::absolute(&entry.source_path)?.to_string_lossy().into_owned(),
         "-map".into(),
         "0:v:0".into(),
     ];
@@ -1249,7 +1272,7 @@ enum RunOutcome {
 /// 停止要求が来たら stdin へ `q` を送る。強制終了ではコンテナが閉じられず、
 /// ファイルハンドルも残るため、まず正常終了を試みる（`D-20`）。
 fn run_ffmpeg(
-    window: &Window,
+    report_progress: &dyn Fn(VideoProgress),
     control: &BatchControl,
     tools: &FfmpegTools,
     plan: &EncodePlan,
@@ -1257,7 +1280,11 @@ fn run_ffmpeg(
     index: usize,
     total: usize,
 ) -> Result<RunOutcome> {
-    let mut child = command(&tools.ffmpeg)
+    let mut encoder = command(&tools.ffmpeg);
+    // 端末のCtrl+CはCLIが受け、FFmpegには通常の停止手順でqを送る。
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut encoder, 0);
+    let mut child = encoder
         .args(&plan.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1304,7 +1331,7 @@ fn run_ffmpeg(
                 if percent - last_emitted >= 0.5 {
                     last_emitted = percent;
                     emit_progress(
-                        window,
+                        report_progress,
                         index,
                         total,
                         Some(entry.source_path.clone()),
@@ -1360,6 +1387,9 @@ fn run_ffmpeg(
     let status = child.wait()?;
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
+    if control.stop_requested.load(Ordering::SeqCst) {
+        return Ok(RunOutcome::Interrupted);
+    }
     if !status.success() {
         let tail: Vec<&str> = stderr_text.lines().rev().take(6).collect();
         let detail = tail.into_iter().rev().collect::<Vec<_>>().join(" / ");
@@ -1378,27 +1408,24 @@ fn run_ffmpeg(
 }
 
 fn emit_progress(
-    window: &Window,
+    report_progress: &dyn Fn(VideoProgress),
     completed: usize,
     total: usize,
     current_path: Option<String>,
     state: &'static str,
     current_file_percent: Option<f64>,
 ) {
-    let _ = window.emit(
-        "batch-progress",
-        VideoProgress {
-            completed,
-            total,
-            current_path,
-            state,
-            current_file_percent,
-        },
-    );
+    report_progress(VideoProgress {
+        completed,
+        total,
+        current_path,
+        state,
+        current_file_percent,
+    });
 }
 
 fn wait_until_can_continue(
-    window: &Window,
+    report_progress: &dyn Fn(VideoProgress),
     control: &BatchControl,
     completed: usize,
     total: usize,
@@ -1408,12 +1435,26 @@ fn wait_until_can_continue(
         if control.stop_requested.load(Ordering::SeqCst) {
             return false;
         }
-        emit_progress(window, completed, total, current_path.clone(), "paused", None);
+        emit_progress(
+            report_progress,
+            completed,
+            total,
+            current_path.clone(),
+            "paused",
+            None,
+        );
         std::thread::sleep(Duration::from_millis(120));
     }
 
     if control.stop_requested.load(Ordering::SeqCst) {
-        emit_progress(window, completed, total, current_path, "stopping", None);
+        emit_progress(
+            report_progress,
+            completed,
+            total,
+            current_path,
+            "stopping",
+            None,
+        );
         return false;
     }
 
@@ -1440,6 +1481,7 @@ fn is_passthrough_request(entry: &VideoInputEntry, settings: &VideoSettings) -> 
         && entry.video_codec == settings.output_format.video_codec_name()
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 pub(crate) async fn process_video_batch(
     window: Window,
@@ -1450,16 +1492,20 @@ pub(crate) async fn process_video_batch(
     control.stop_requested.store(false, Ordering::SeqCst);
     let control = control.inner().clone();
 
-    tauri::async_runtime::spawn_blocking(move || process_impl(window, request, control))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("{error:#}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        process_impl(request, control, &|event| {
+            let _ = window.emit("batch-progress", event);
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("{error:#}"))
 }
 
-fn process_impl(
-    window: Window,
+pub(crate) fn process_impl(
     request: VideoProcessRequest,
     control: BatchControl,
+    report_progress: &dyn Fn(VideoProgress),
 ) -> Result<VideoProcessResponse> {
     let tools = resolve_tools(request.settings.ffmpeg_path.as_deref())?;
     // エンコーダの確認はプロセス起動を伴うので、バッチの先頭で 1 回だけ行う。
@@ -1474,12 +1520,19 @@ fn process_impl(
     fs::create_dir_all(&output_root)
         .with_context(|| format!("failed to create output root: {}", output_root.display()))?;
 
+    let protected_inputs = protected_input_paths(
+        request.settings.overwrite,
+        request
+            .entries
+            .iter()
+            .map(|entry| entry.source_path.as_str()),
+    );
     let total = request.entries.len();
     let mut results = Vec::with_capacity(total);
 
     for (index, entry) in request.entries.iter().enumerate() {
         if !wait_until_can_continue(
-            &window,
+            report_progress,
             &control,
             index,
             total,
@@ -1489,7 +1542,7 @@ fn process_impl(
         }
 
         emit_progress(
-            &window,
+            report_progress,
             index,
             total,
             Some(entry.source_path.clone()),
@@ -1500,7 +1553,7 @@ fn process_impl(
         let started = Instant::now();
         let mut result = catch_task_panic("video processing", || {
             process_one(
-                &window,
+                report_progress,
                 &control,
                 &tools,
                 entry,
@@ -1508,6 +1561,7 @@ fn process_impl(
                 encoder,
                 rate,
                 &output_root,
+                &protected_inputs,
                 index,
                 total,
             )
@@ -1520,7 +1574,7 @@ fn process_impl(
         results.push(result);
 
         emit_progress(
-            &window,
+            report_progress,
             index + 1,
             total,
             Some(entry.source_path.clone()),
@@ -1530,7 +1584,7 @@ fn process_impl(
 
         if interrupted || control.stop_requested.load(Ordering::SeqCst) {
             emit_progress(
-                &window,
+                report_progress,
                 index + 1,
                 total,
                 Some(entry.source_path.clone()),
@@ -1566,7 +1620,7 @@ fn failure_item(entry: &VideoInputEntry, reason: String) -> VideoResultItem {
 
 #[allow(clippy::too_many_arguments)]
 fn process_one(
-    window: &Window,
+    report_progress: &dyn Fn(VideoProgress),
     control: &BatchControl,
     tools: &FfmpegTools,
     entry: &VideoInputEntry,
@@ -1574,6 +1628,7 @@ fn process_one(
     encoder: &'static str,
     rate: RateControl,
     output_root: &Path,
+    protected_inputs: &HashSet<PathBuf>,
     index: usize,
     total: usize,
 ) -> Result<VideoResultItem> {
@@ -1583,32 +1638,12 @@ fn process_one(
         settings.output_format.extension(),
         settings.overwrite,
     )?;
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create output directory: {}", parent.display()))?;
-    }
-
-    // 出力は一時ファイルへ書き、成功時にリネームする。
-    // 途中のファイルを完成品として残さないため（`D-20`）。
-    let temp_path =
-        output_path.with_extension(format!("{}.part", settings.output_format.extension()));
-    if temp_path.exists() {
-        let _ = fs::remove_file(&temp_path);
-    }
-
-    let plan = build_encode_plan(entry, settings, tools, encoder, rate, &temp_path)?;
-    let outcome = run_ffmpeg(window, control, tools, &plan, entry, index, total);
-
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(error);
-        }
-    };
+    ensure_output_is_not_other_input(&output_path, &entry.source_path, protected_inputs)?;
+    let staged_output = stage_output(&output_path)?;
+    let plan = build_encode_plan(entry, settings, tools, encoder, rate, &staged_output)?;
+    let outcome = run_ffmpeg(report_progress, control, tools, &plan, entry, index, total)?;
 
     if matches!(outcome, RunOutcome::Interrupted) {
-        let _ = fs::remove_file(&temp_path);
         return Ok(VideoResultItem {
             source_path: entry.source_path.clone(),
             output_path: None,
@@ -1629,40 +1664,30 @@ fn process_one(
     }
 
     let mut warnings = plan.warnings.clone();
-    let encoded_size = fs::metadata(&temp_path)
-        .with_context(|| format!("出力が見つかりません: {}", temp_path.display()))?
+    let encoded_size = fs::metadata(&staged_output)
+        .with_context(|| format!("出力が見つかりません: {}", staged_output.display()))?
         .len();
+    if encoded_size == 0 {
+        anyhow::bail!("FFmpegの出力が空です");
+    }
 
     // 何も変えない指定で太った場合は元をコピーする。画像モードと同じ扱い。
     let use_source_copy = encoded_size > entry.file_size && is_passthrough_request(entry, settings);
     if use_source_copy {
-        let _ = fs::remove_file(&temp_path);
-        fs::copy(&entry.source_path, &output_path).with_context(|| {
-            format!("failed to copy source to {}", output_path.display())
-        })?;
+        fs::copy(&entry.source_path, &staged_output)
+            .with_context(|| format!("failed to copy source to {}", staged_output.display()))?;
         warnings.push("再圧縮すると大きくなるため、元のファイルをコピーしました".to_string());
-    } else {
-        // Windows の rename は宛先があると失敗するため、上書き時は先に消す。
-        if output_path.exists() {
-            fs::remove_file(&output_path).with_context(|| {
-                format!("failed to replace existing output: {}", output_path.display())
-            })?;
-        }
-        if let Err(error) = fs::rename(&temp_path, &output_path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(anyhow!(error)
-                .context(format!("failed to finalize output: {}", output_path.display())));
-        }
     }
-
-    let final_size = fs::metadata(&output_path)?.len();
+    let final_size = fs::metadata(&staged_output)?.len();
     let _ = apply_timestamps_from(
         Path::new(&entry.source_path),
         &settings.timestamps,
-        &output_path,
+        &staged_output,
     );
+    save_staged_output(staged_output, &output_path, settings.overwrite)?;
 
-    let (width, height) = output_dimensions(tools, &output_path).unwrap_or((entry.width, entry.height));
+    let (width, height) =
+        output_dimensions(tools, &output_path).unwrap_or((entry.width, entry.height));
     let saved = entry.file_size as i64 - final_size as i64;
     let saved_percent = if entry.file_size > 0 {
         Some(saved as f64 / entry.file_size as f64 * 100.0)

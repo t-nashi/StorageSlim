@@ -1,0 +1,12 @@
+[package]
+name = "storageslim-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+storageslim = { path = "..", default-features = false, features = ["cli"] }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"

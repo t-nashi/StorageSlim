@@ -8,6 +8,16 @@ edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[workspace]
+members = ["cli"]
+default-members = ["."]
+resolver = "2"
+
+[features]
+default = ["gui"]
+gui = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-fs", "dep:tauri-plugin-opener"]
+cli = ["dep:clap", "dep:ctrlc"]
+
 [lib]
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
@@ -16,10 +26,10 @@ name = "storageslim_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", optional = true , features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", optional = true , features = [] }
 anyhow = "1"
 dirs-next = "2"
 filetime = "0.2"
@@ -28,9 +38,17 @@ heif-oxide = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "avif"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri-plugin-dialog = "2"
-tauri-plugin-opener = "2"
+tempfile = "3"
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-opener = { version = "2", optional = true }
 walkdir = "2"
 webp = "0.3"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
-tauri-plugin-fs = "2.5.1"
+tauri-plugin-fs = { version = "2.5.1", optional = true }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
+ctrlc = { version = "3", optional = true }
+
+[[bin]]
+name = "storageslim"
+path = "src/main.rs"
+required-features = ["gui"]

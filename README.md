@@ -68,6 +68,29 @@ StorageSlim は、画像と動画をローカル PC 上で圧縮・リサイズ�
 - 可変フレームレートは固定化される
 - エンコード中の一時停止はできない（次のファイルの前で止まる）
 
+## CLI
+
+`storageslim-cli` は GUI と同じ画像・動画処理を端末から実行します。Rust が入った環境で、リポジトリルートからビルドできます。画像処理には FFmpeg や Node.js は不要です。
+
+```sh
+cargo build --locked --release --manifest-path src-tauri/cli/Cargo.toml
+```
+
+実行ファイルは `src-tauri/target/release/storageslim-cli` です。Windows では末尾に `.exe` が付きます。以下は macOS の実行例です。
+
+```sh
+./src-tauri/target/release/storageslim-cli image --output ./out-images --jpeg-quality 80 ./input-images
+./src-tauri/target/release/storageslim-cli image --output ./out-webp --format webp --long-edge 1200 ./input-images
+./src-tauri/target/release/storageslim-cli video --output ./out-video --format webm --long-edge 720 ./input-video
+```
+
+各モードの `--help` で設定項目を確認できます。入力にはファイルとフォルダを複数指定でき、フォルダは再帰的に探索します。動画は `ffmpeg` と `ffprobe` が必要です。両方を PATH に通すか、`--ffmpeg <PATH>` で実行ファイルや格納フォルダを指定してください。
+
+- 標準出力に結果の JSON を1件、標準エラーに進捗の JSON を1行ずつ出します。進捗は `--quiet` で省略できます。結果にはファイルごとの出力先、容量、警告・失敗理由、読込時のスキップが含まれます。動画の対象外種別は `excludedCount` に集計します。
+- 終了コードは、成功 `0`、処理・読込エラーまたは対象なし `1`、引数エラー `2`、`Ctrl+C` による中断 `130` です。バッチ開始前に処理を続行できない場合は標準エラーに理由を出します。
+- `--overwrite` を指定すると出力先の同名ファイルを置き換えます。出力先がバッチ内の別の入力ファイルを指す場合、その出力は失敗として記録します。
+- `Ctrl+C` は、画像では処理中の1枚を完了してから、動画では処理中の一時出力を破棄してから停止します。停止までに完了した出力は保存されます。
+
 ## FFmpeg の用意
 
 動画圧縮モードは FFmpeg（`ffmpeg` と `ffprobe`）を必要とします。次の順に探します。
